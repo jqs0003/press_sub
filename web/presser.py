@@ -91,6 +91,141 @@ def find_executable(name: str) -> str:
     return name
 
 
+def _parse_frame_rate(rate_str: str) -> float:
+    """将 ffprobe 返回的帧率分数字符串（如 25/1、24000/1001）解析为浮点数"""
+    if not rate_str:
+        return 0.0
+    if "/" in rate_str:
+        num, den = rate_str.split("/", 1)
+        try:
+            d = float(den)
+            return float(num) / d if d > 0 else 0.0
+        except ValueError:
+            return 0.0
+    try:
+        return float(rate_str)
+    except ValueError:
+        return 0.0
+
+
+def _detect_timestamp_sync_fix(ffprobe_bin: str, video_path: Path) -> Dict[str, Any]:
+    """
+    探测视频/音频流是否存在 MP4 容器虚假 stts 跳空（常见于分段混流导致的音画逐渐漂移）。
+    正常片源返回 mode='normal'，继续高速 -c:a copy；异常片源返回对应校准策略。
+    """
+    default_res: Dict[str, Any] = {"mode": "normal", "r_fps_expr": "", "v_gap": 0.0, "a_gap": 0.0}
+    try:
+        probe_cmd = [
+            ffprobe_bin, "-v", "error",
+            "-show_entries", "format=duration:stream=index,codec_type,codec_name,profile,r_frame_rate,nb_frames,sample_rate,duration",
+            "-of", "json", str(video_path),
+        ]
+        res = subprocess.run(probe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+        if res.returncode != 0:
+            return default_res
+        info = json.loads(res.stdout.decode("utf-8", errors="ignore") or "{}")
+    except Exception:
+        return default_res
+
+    streams = info.get("streams") or []
+    fmt_dur = float((info.get("format") or {}).get("duration") or 0)
+    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if not v_stream or not a_stream:
+        return default_res
+
+    # 检查音频流：计算实际采样数对应的真实音频时长
+    a_codec = (a_stream.get("codec_name") or "").lower()
+    a_profile = (a_stream.get("profile") or "").upper()
+    sr = int(a_stream.get("sample_rate") or 0)
+    a_frames = int(a_stream.get("nb_frames") or 0)
+    a_dur = float(a_stream.get("duration") or fmt_dur or 0)
+
+    samples_per_pkt = 0
+    if a_codec == "aac" and a_profile in ("LC", "MAIN", "LTP", ""):
+        samples_per_pkt = 1024
+    elif a_codec == "mp3":
+        samples_per_pkt = 1152
+
+    if samples_per_pkt <= 0 or sr <= 0 or a_frames <= 0 or a_dur <= 0:
+        return default_res
+
+    raw_a_dur = (a_frames * samples_per_pkt) / float(sr)
+    a_gap = a_dur - raw_a_dur
+    # 若差距不大（<=0.25s）或疑似非标准打包比例（如 >25% 偏差的 HE-AAC），不触发修改
+    if a_gap <= 0.25 or a_gap >= a_dur * 0.25:
+        return default_res
+
+    # 检查视频流：计算按标称帧率连续播放时的真实时长
+    v_dur = float(v_stream.get("duration") or fmt_dur or 0)
+    v_frames = int(v_stream.get("nb_frames") or 0)
+    r_fps_raw = (v_stream.get("r_frame_rate") or "").strip()
+    r_fps = _parse_frame_rate(r_fps_raw)
+    v_gap = 0.0
+    if 1.0 <= r_fps <= 120.0 and v_frames > 0 and v_dur > 0:
+        raw_v_dur = v_frames / r_fps
+        v_gap = v_dur - raw_v_dur
+
+    # 音画两侧被注入了完全一致的虚假跳空：双方同步恢复为连续时间线，确保音画+VTT三合一同步
+    if v_gap > 0.25 and abs(v_gap - a_gap) <= 0.35 and v_gap < v_dur * 0.25:
+        return {
+            "mode": "normalize_both",
+            "r_fps_expr": r_fps_raw if "/" in r_fps_raw else f"{r_fps:.6f}",
+            "v_gap": v_gap,
+            "a_gap": a_gap,
+        }
+
+    # 仅音频有离散采样缺失（真实 VFR 视频）：保留视频时间轴，给音频补齐静音间隙
+    return {
+        "mode": "pad_audio_silence",
+        "r_fps_expr": "",
+        "v_gap": v_gap,
+        "a_gap": a_gap,
+    }
+
+
+def _build_ffmpeg_command(
+    ffmpeg_bin: str,
+    v_path: Path,
+    tmp_out: Path,
+    safe_sub_arg: str,
+    force_style: str,
+    encoder: str,
+    bitrate: str,
+    sync_fix: Dict[str, Any],
+) -> List[str]:
+    """根据编码器与时间戳探测结果组装 FFmpeg 压制命令"""
+    sub_filter = f"subtitles='{safe_sub_arg}':force_style='{force_style}'"
+    mode = sync_fix.get("mode", "normal")
+
+    if mode == "normalize_both":
+        vf = f"setpts=N/(({sync_fix['r_fps_expr']})*TB),{sub_filter}"
+        video_sync_args = ["-fps_mode", "passthrough"]
+        audio_args = ["-af", "asetpts=N/SR/TB", "-c:a", "aac", "-b:a", "96k"]
+    elif mode == "pad_audio_silence":
+        vf = sub_filter
+        video_sync_args = []
+        audio_args = ["-af", "aresample=async=1:first_pts=0", "-c:a", "aac", "-b:a", "96k"]
+    else:
+        vf = sub_filter
+        video_sync_args = []
+        audio_args = ["-c:a", "copy"]
+
+    encode_args = ["-c:v", encoder, "-b:v", bitrate]
+    if encoder == "libx264":
+        encode_args.extend(["-preset", "veryfast"])
+
+    return [
+        ffmpeg_bin, "-y",
+        "-i", str(v_path),
+        "-vf", vf,
+        *video_sync_args,
+        *encode_args,
+        *audio_args,
+        str(tmp_out),
+    ]
+
+
 class TaskManager:
     _instance = None
     _lock = threading.Lock()
@@ -330,15 +465,21 @@ class TaskManager:
             safe_sub_arg = str(safe_sub.as_posix()).replace(":", r"\:").replace("'", r"\'")
 
             try:
-                cmd = [
-                    ffmpeg_bin, "-y",
-                    "-i", str(v_path),
-                    "-vf", f"subtitles='{safe_sub_arg}':force_style='{force_style}'",
-                    "-c:v", encoder,
-                    "-b:v", bitrate,
-                    "-c:a", "copy",
-                    str(tmp_out)
-                ]
+                sync_fix = _detect_timestamp_sync_fix(ffprobe_bin, v_path)
+                if sync_fix["mode"] == "normalize_both":
+                    self.add_log(
+                        "INFO",
+                        f"[{v_path.name}] 检测到音画容器存在虚假跳空 (V+{sync_fix['v_gap']:.2f}s / A+{sync_fix['a_gap']:.2f}s)，已自动启用时间轴连续校准",
+                    )
+                elif sync_fix["mode"] == "pad_audio_silence":
+                    self.add_log(
+                        "INFO",
+                        f"[{v_path.name}] 检测到音频采样缺失 (+{sync_fix['a_gap']:.2f}s)，已自动启用音轨静音填充校准",
+                    )
+
+                cmd = _build_ffmpeg_command(
+                    ffmpeg_bin, v_path, tmp_out, safe_sub_arg, force_style, encoder, bitrate, sync_fix
+                )
 
                 t0 = time.time()
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -369,7 +510,9 @@ class TaskManager:
                 # 若硬件加速失败，自动尝试 libx264 兜底
                 if returncode != 0 and encoder != "libx264" and not self.cancel_requested:
                     self.add_log("WARN", f"[{v_path.name}] 硬件加速({encoder})失败，尝试切换 libx264 兜底...")
-                    cmd[cmd.index("-c:v") + 1] = "libx264"
+                    cmd = _build_ffmpeg_command(
+                        ffmpeg_bin, v_path, tmp_out, safe_sub_arg, force_style, "libx264", bitrate, sync_fix
+                    )
                     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     with self._state_lock:
                         self._active_processes[v_path.name] = proc
